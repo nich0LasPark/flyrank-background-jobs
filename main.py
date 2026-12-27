@@ -75,6 +75,28 @@ async def make_report(ctx: inngest.Context) -> dict:
     return await ctx.step.run("build-report", _build_report)
 
 
+@inngest_client.create_function(
+    fn_id="heartbeat",
+    trigger=inngest.TriggerCron(cron="* * * * *"),
+)
+async def heartbeat(ctx: inngest.Context) -> dict:
+    def _summarize() -> dict:
+        counts = {"pending": 0, "done": 0, "failed": 0}
+        for rec in reports.values():
+            status = rec.get("status", "pending")
+            if status in counts:
+                counts[status] += 1
+        summary = (
+            f"[heartbeat] pending={counts['pending']} "
+            f"done={counts['done']} failed={counts['failed']}"
+        )
+        logger.info(summary)
+        print(summary, flush=True)
+        return {"summary": summary, **counts}
+
+    return await ctx.step.run("log-summary", _summarize)
+
+
 app = FastAPI(title="Background Report API", version="1.0")
 
 
@@ -125,5 +147,5 @@ def get_report(report_id: str):
 inngest.fast_api.serve(
     app,
     inngest_client,
-    [say_hello, make_report],
+    [say_hello, make_report, heartbeat],
 )
