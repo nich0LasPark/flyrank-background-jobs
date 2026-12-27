@@ -3,7 +3,8 @@ import logging
 from typing import Optional
 import uuid
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import inngest
 import inngest.fast_api
@@ -24,6 +25,16 @@ class ReportRequest(BaseModel):
     topic: Optional[str] = None
 
 
+async def on_report_failure(ctx: inngest.Context) -> None:
+    original_event = ctx.event.data.get("event", {})
+    original_data = original_event.get("data", {})
+    report_id = original_data.get("id")
+    error_info = ctx.event.data.get("error", {})
+    if report_id and report_id in reports:
+        reports[report_id]["status"] = "failed"
+        reports[report_id]["error"] = error_info.get("message", "Job failed after retries")
+
+
 @inngest_client.create_function(
     fn_id="say-hello",
     trigger=inngest.TriggerEvent(event="test/hello"),
@@ -36,6 +47,8 @@ async def say_hello(ctx: inngest.Context) -> str:
 @inngest_client.create_function(
     fn_id="make-report",
     trigger=inngest.TriggerEvent(event="report/requested"),
+    retries=2,
+    on_failure=on_report_failure,
 )
 async def make_report(ctx: inngest.Context) -> dict:
     report_id = str(ctx.event.data["id"])
@@ -44,6 +57,9 @@ async def make_report(ctx: inngest.Context) -> dict:
     await ctx.step.sleep("do-the-slow-work", datetime.timedelta(seconds=8))
 
     def _build_report() -> dict:
+        if topic.lower() == "fail":
+            raise RuntimeError("The report oven is broken!")
+
         completed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         result_text = (
             f"Background report for '{topic}': generated asynchronously after 8s simulated work "
@@ -62,6 +78,12 @@ async def make_report(ctx: inngest.Context) -> dict:
 app = FastAPI(title="Background Report API", version="1.0")
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+    first_error = exc.errors()[0] if exc.errors() else {"msg": "Invalid request"}
+    return JSONResponse(status_code=400, content={"error": first_error.get("msg", "Invalid input")})
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
@@ -69,8 +91,14 @@ def health_check():
 
 @app.post("/reports", status_code=202)
 async def request_report(payload: ReportRequest):
+    if payload.topic is None or not payload.topic.strip():
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Field 'topic' is required and cannot be empty"},
+        )
+
     report_id = str(uuid.uuid4())
-    topic = (payload.topic or "").strip()
+    topic = payload.topic.strip()
     reports[report_id] = {
         "id": report_id,
         "topic": topic,
