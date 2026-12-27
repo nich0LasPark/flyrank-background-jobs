@@ -1,5 +1,6 @@
 import datetime
 import logging
+from pathlib import Path
 from typing import Optional
 import uuid
 
@@ -11,6 +12,7 @@ import inngest.fast_api
 from pydantic import BaseModel
 
 logger = logging.getLogger("uvicorn")
+OUTBOX_DIR = Path(__file__).resolve().parent / "outbox"
 
 inngest_client = inngest.Inngest(
     app_id="report-api",
@@ -54,20 +56,33 @@ async def make_report(ctx: inngest.Context) -> dict:
     report_id = str(ctx.event.data["id"])
     topic = str(ctx.event.data["topic"])
 
+    existing = reports.get(report_id)
+    if existing and existing.get("status") == "done":
+        return existing
+
     await ctx.step.sleep("do-the-slow-work", datetime.timedelta(seconds=8))
 
     def _build_report() -> dict:
         if topic.lower() == "fail":
             raise RuntimeError("The report oven is broken!")
 
+        current = reports.get(report_id)
+        if current and current.get("status") == "done":
+            return current
+
         completed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         result_text = (
             f"Background report for '{topic}': generated asynchronously after 8s simulated work "
             f"at {completed_at}."
         )
-        record = reports.get(report_id, {"id": report_id, "topic": topic})
+        OUTBOX_DIR.mkdir(parents=True, exist_ok=True)
+        outbox_path = OUTBOX_DIR / f"{report_id}.txt"
+        outbox_path.write_text(result_text + "\n", encoding="utf-8")
+
+        record = current or {"id": report_id, "topic": topic}
         record["status"] = "done"
         record["result"] = result_text
+        record["outbox_file"] = f"outbox/{report_id}.txt"
         record["completed_at"] = completed_at
         reports[report_id] = record
         return record
@@ -109,6 +124,11 @@ async def validation_exception_handler(_request: Request, exc: RequestValidation
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+
+@app.get("/reports")
+def list_reports():
+    return list(reports.values())
 
 
 @app.post("/reports", status_code=202)
